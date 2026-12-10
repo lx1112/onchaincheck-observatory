@@ -4064,6 +4064,7 @@ ${r.pool_key}`;
   });
 }
 var BudgetUsed = class extends Error {
+  name = "BudgetUsed";
 };
 var POOL_COLUMNS = [
   "chain",

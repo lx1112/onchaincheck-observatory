@@ -1,72 +1,11 @@
 // Built from a private repository (agent-data-api scripts/hl-leaders.ts). Do not edit.
 import { createRequire } from 'module'; const require = createRequire(import.meta.url);
 
-// src/history/insert-sql.ts
-var lit = (v) => v === null ? "NULL" : typeof v === "number" ? Number.isFinite(v) ? String(v) : "NULL" : `'${v.replace(/'/g, "''")}'`;
-function insertSql(table, cols, rows2, tail, per = 200) {
-  const out = [];
-  for (let i = 0; i < rows2.length; i += per) {
-    const values = rows2.slice(i, i + per).map((r) => `(${cols.map((c) => lit(r[c] ?? null)).join(",")})`).join(",\n");
-    out.push(`INSERT INTO ${table} (${cols.join(",")}) VALUES
-${values}
-${tail};`);
-  }
-  return out;
-}
-
 // src/hyperliquid/info.ts
-var INFO = "https://api.hyperliquid.xyz/info";
-var HL_HEADERS = { "content-type": "application/json", accept: "application/json", "user-agent": "onchaincheck/1.0 (+https://onchaincheck.dev)" };
 var num = (v) => {
   const x = typeof v === "string" && v !== "" ? Number(v) : typeof v === "number" ? v : NaN;
   return Number.isFinite(x) ? x : null;
 };
-
-// src/hyperliquid/history.ts
-var utcDay = (nowS) => new Date(nowS * 1e3).toISOString().slice(0, 10);
-var DAY_COLS = ["day", "period", "rank", "address", "display_name", "account_value", "pnl", "roi", "volume"];
-function leaderDaySql(rows2, day2) {
-  const r = rows2.map((x) => ({ day: day2, period: x.period, rank: x.rank, address: x.address, display_name: x.display_name, account_value: x.account_value, pnl: x.pnl, roi: x.roi, volume: x.volume }));
-  return insertSql("hl_leader_days", DAY_COLS, r, "ON CONFLICT DO NOTHING", 250);
-}
-var POSITION_PICKS = [
-  ["month", 50],
-  ["week", 25],
-  ["all", 25]
-];
-function positionAccounts(rows2, picks = POSITION_PICKS) {
-  const out = [];
-  for (const [period, n] of picks) {
-    for (const r of rows2.filter((x) => x.period === period && x.rank <= n).sort((a, b) => a.rank - b.rank)) if (!out.includes(r.address)) out.push(r.address);
-  }
-  return out;
-}
-function positionRows(address, state, ts) {
-  const s = state ?? {};
-  const accountValue = num(s.marginSummary?.accountValue);
-  const out = [];
-  for (const ap of Array.isArray(s.assetPositions) ? s.assetPositions : []) {
-    const p = ap?.position ?? null;
-    const size = num(p?.szi);
-    if (!p || typeof p.coin !== "string" || !p.coin || size === null || size === 0) continue;
-    out.push({
-      ts,
-      address,
-      coin: p.coin.slice(0, 40),
-      size,
-      notional_usd: num(p.positionValue),
-      entry_px: num(p.entryPx),
-      liq_px: num(p.liquidationPx),
-      leverage: num(p.leverage?.value),
-      unrealized_pnl: num(p.unrealizedPnl),
-      account_value: accountValue
-    });
-  }
-  if (!out.length) out.push({ ts, address, coin: "", size: 0, notional_usd: 0, entry_px: null, liq_px: null, leverage: null, unrealized_pnl: 0, account_value: accountValue });
-  return out;
-}
-var POS_COLS = ["ts", "address", "coin", "size", "notional_usd", "entry_px", "liq_px", "leverage", "unrealized_pnl", "account_value"];
-var positionSql = (rows2) => insertSql("hl_positions", POS_COLS, rows2, "ON CONFLICT DO NOTHING", 200);
 
 // src/hyperliquid/leaders.ts
 var LEADERBOARD_URL = "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard";
@@ -96,11 +35,11 @@ function leaderRows(file2, nowS, top = TOP_PER_PERIOD) {
   return out;
 }
 var COLUMNS = ["period", "rank", "address", "display_name", "account_value", "pnl", "roi", "volume", "updated_at"];
-var lit2 = (v) => v === null ? "NULL" : typeof v === "number" ? Number.isFinite(v) ? String(v) : "NULL" : `'${v.replace(/'/g, "''")}'`;
+var lit = (v) => v === null ? "NULL" : typeof v === "number" ? Number.isFinite(v) ? String(v) : "NULL" : `'${v.replace(/'/g, "''")}'`;
 function replaceStatements(rows2, nowS, perStatement = 250) {
   const out = [];
   for (let i = 0; i < rows2.length; i += perStatement) {
-    const values = rows2.slice(i, i + perStatement).map((r) => `(${COLUMNS.map((c) => lit2(r[c])).join(",")})`).join(",\n");
+    const values = rows2.slice(i, i + perStatement).map((r) => `(${COLUMNS.map((c) => lit(r[c])).join(",")})`).join(",\n");
     out.push(
       `INSERT INTO hl_leaders (${COLUMNS.join(",")}) VALUES
 ${values}
@@ -212,36 +151,4 @@ var statements = replaceStatements(rows, now);
 if (db) {
   await db.exec(statements, "hl-leaders");
   console.log(`hl-leaders: wrote ${rows.length} rows in ${statements.length - 1} statements`);
-}
-var day = utcDay(now);
-if (db) {
-  const [{ n }] = await db.query(`SELECT count(*) AS n FROM hl_leader_days WHERE day = '${day}' AND period = 'all'`);
-  if (Number(n) > 0) console.log(`hl-leaders: ${day} already recorded in hl_leader_days`);
-  else {
-    await db.exec(leaderDaySql(rows, day), "hl-leader-days");
-    console.log(`hl-leaders: recorded ${rows.length} leaderboard rows for ${day}`);
-  }
-}
-var picked = positionAccounts(rows);
-var positions = [];
-var failed = 0;
-for (const address of picked) {
-  try {
-    const r = await fetch(INFO, { method: "POST", headers: HL_HEADERS, body: JSON.stringify({ type: "clearinghouseState", user: address }), signal: AbortSignal.timeout(15e3) });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    positions.push(...positionRows(address, await r.json(), now));
-  } catch (e) {
-    failed++;
-    console.error(`hl-leaders: positions of ${address}: ${e}`);
-  }
-  await new Promise((ok) => setTimeout(ok, 150));
-}
-var open = positions.filter((p) => p.coin !== "");
-console.log(`hl-leaders: positions of ${picked.length - failed}/${picked.length} top accounts: ${open.length} open, ${positions.length - open.length} flat`);
-if (failed > picked.length / 2) throw new Error("most position reads failed; not recording this snapshot");
-if (dry) {
-  for (const p of open.slice(0, 3)) console.log(`  ${p.address} ${p.coin} ${p.size} $${Math.round(p.notional_usd ?? 0)}`);
-} else {
-  await db.exec(positionSql(positions), "hl-positions");
-  console.log(`hl-leaders: recorded ${positions.length} position rows`);
 }
